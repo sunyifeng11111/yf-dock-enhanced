@@ -235,9 +235,38 @@ func checkPreviewSettings() async -> Int32 {
     await failingImages.refresh([sample])?.value
     require(failingImages.hasFreshImages(for: [sample], since: failedAt), "a failed screenshot releases the presentation instead of holding it")
 
-    let switcher = NativeWindowSwitcher(controller: WindowController(), applicationFilter: { _ in false })
     let second = AppWindow(element: sample.element, key: WindowKey(pid: getpid(), id: 502), title: "Controlled second", frame: sample.frame,
                            state: WindowState(id: 502, minimized: false, canMinimize: true, fullScreen: false))
+    var attempts: [[WindowKey]] = []
+    let recovery = PreviewImages(captureAccess: { true }, capture: { windows, _, publish in
+        attempts.append(windows.map(\.key))
+        for window in windows where window.key == sample.key { publish(window.key, picture) }
+    })
+    await recovery.refresh([sample, second])?.value
+    await pause(0.25)
+    require(attempts == [[sample.key, second.key], [second.key]],
+            "only a missing thumbnail is retried, once even when capture keeps failing")
+    attempts.removeAll()
+    await recovery.refresh([second])?.value
+    recovery.setCaptureDemand(active: false)
+    recovery.setCaptureDemand(active: true)
+    await pause(0.15)
+    require(attempts == [[second.key]], "closing and reopening cannot revive a delayed retry")
+    attempts.removeAll()
+    await recovery.refresh([second])?.value
+    recovery.updateAvailability(hasConsumers: true, captureGranted: false)
+    recovery.updateAvailability(hasConsumers: true, captureGranted: true)
+    await pause(0.15)
+    require(attempts == [[second.key]], "revoking access retires delayed work even if permission returns")
+    let uncached = PreviewImages(captureAccess: { true }, capture: { windows, _, publish in
+        for window in windows { publish(window.key, picture) }
+    })
+    uncached.refresh([minimized])
+    uncached.refresh([sample])
+    await pause(0.75)
+    require(uncached.cache[sample.key] === picture, "an uncached restored window gets its image after settling without another poll")
+
+    let switcher = NativeWindowSwitcher(controller: WindowController(), applicationFilter: { _ in false })
     switcher.setCandidatesForCheck([SwitcherCandidate(window: sample, app: .current), SwitcherCandidate(window: second, app: .current)])
     var selectionEvents: [Bool] = []
     var ready = false

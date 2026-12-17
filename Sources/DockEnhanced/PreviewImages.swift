@@ -26,7 +26,12 @@ final class PreviewImages {
     // Request time of the newest completed screenshot attempt per window,
     // whether or not it produced an image.
     private var attempted: [WindowKey: TimeInterval] = [:]
-    private var queued: [AppWindow] = []
+    private struct Request {
+        let window: AppWindow
+        let isRetry: Bool
+    }
+    private var queued: [Request] = []
+    private var delayed: [WindowKey: UUID] = [:]
     private var activeCapture: UUID?
     private var captureTask: Task<Void, Never>?
     private static let windowCache = CaptureWindowCache()
@@ -90,7 +95,7 @@ final class PreviewImages {
             return
         }
         permissionGranted = captureGranted
-        if (!hasConsumers || !captureGranted) && (activeCapture != nil || !cache.isEmpty) { clear() }
+        if (!hasConsumers || !captureGranted) && (activeCapture != nil || !cache.isEmpty || !delayed.isEmpty) { clear() }
     }
 
     /// Closing a panel stops new screenshots and retires pending callbacks,
@@ -102,6 +107,11 @@ final class PreviewImages {
 
     @discardableResult
     func refresh(_ windows: [AppWindow]) -> Task<Void, Never>? {
+        refreshRequests(windows.map { Request(window: $0, isRetry: false) })
+    }
+
+    @discardableResult
+    private func refreshRequests(_ requests: [Request]) -> Task<Void, Never>? {
         guard sessionAvailable() else {
             suspendCapture()
             return nil
@@ -114,33 +124,45 @@ final class PreviewImages {
         // Observe transitions even while another screenshot is suspended. A
         // visible -> minimized -> visible cycle must also retire the old request.
         let time = now()
-        for window in windows {
+        var ready: [Request] = []
+        var settling: [Request] = []
+        var deadline = time
+        let keys = Set(requests.map { $0.window.key })
+        queued.removeAll { keys.contains($0.window.key) }
+        for request in requests {
+            let window = request.window
+            delayed[window.key] = nil
             let previous = observations[window.key]
             if previous == nil || previous?.minimized != window.state.minimized {
                 observations[window.key] = Observation(minimized: window.state.minimized, revision: UUID(),
                     readyAfter: previous?.minimized == true && !window.state.minimized ? time + 0.6 : time)
             }
+            guard let observation = observations[window.key], !observation.minimized else { continue }
+            if observation.readyAfter <= time {
+                ready.append(request)
+            } else if cache[window.key] == nil {
+                settling.append(request)
+                deadline = max(deadline, observation.readyAfter)
+            }
         }
-        let visible = windows.filter {
-            !$0.state.minimized && time >= (observations[$0.key]?.readyAfter ?? .infinity)
-        }
-        guard !visible.isEmpty else { return nil }
+        scheduleMissing(settling, after: deadline - time)
+        guard !ready.isEmpty else { return nil }
         guard activeCapture == nil else {
-            // An in-flight screenshot may predate the presentation asking now;
-            // run this request as soon as it finishes instead of dropping it.
-            let keys = Set(visible.map(\.key))
-            queued = queued.filter { !keys.contains($0.key) } + visible
+            queued.append(contentsOf: ready)
             return nil
         }
+        let visible = ready.map(\.window)
         let token = UUID()
         activeCapture = token
         let requestedGeneration = generation
         let revisions = Dictionary(visible.map { ($0.key, observations[$0.key]!.revision) }, uniquingKeysWith: { first, _ in first })
         let current: @MainActor () -> Bool = { self.sessionAvailable() && self.generation == requestedGeneration && self.hasConsumers && self.captureDemand && self.permissionGranted && self.captureAccess() }
+        var delivered = Set<WindowKey>()
         let work = startCapture(visible, current) { key, image in
             guard current(), let revision = revisions[key],
                   self.observations[key]?.revision == revision,
                   self.observations[key]?.minimized == false else { return }
+            delivered.insert(key)
             self.cache[key] = image
             self.attempted[key] = max(self.attempted[key] ?? -.infinity, time)
             self.order.removeAll { $0 == key }
@@ -160,22 +182,45 @@ final class PreviewImages {
                     self.captureTask = nil
                     let next = self.queued
                     self.queued = []
-                    if !next.isEmpty { self.refresh(next) }
+                    if !next.isEmpty { self.refreshRequests(next) }
                 }
             }
             // Titles, icons and previous images remain usable on capture failure.
             await work.value
             if current() {
                 for key in revisions.keys { self.attempted[key] = max(self.attempted[key] ?? -.infinity, time) }
+                // Release the presentation on the first attempt. Give only
+                // icon-only misses one more chance, outside the reveal budget.
+                let missing = ready.filter {
+                    let key = $0.window.key
+                    return !$0.isRetry && !delivered.contains(key) && self.cache[key] == nil &&
+                        self.observations[key]?.revision == revisions[key]
+                }
+                self.scheduleMissing(missing.map { Request(window: $0.window, isRetry: true) }, after: 0.06)
             }
             // A permission change during capture also clears existing images.
             if self.sessionAvailable() && self.hasConsumers && self.permissionGranted && !self.captureAccess() { self.clear() }
         }
     }
 
+    // A newer inventory, minimization or end of demand supersedes the delay.
+    // Group windows so recovery still uses a single shareable-window listing.
+    private func scheduleMissing(_ requests: [Request], after delay: TimeInterval) {
+        guard !requests.isEmpty else { return }
+        let token = UUID()
+        for request in requests { delayed[request.window.key] = token }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self else { return }
+            let pending = requests.filter { self.delayed[$0.window.key] == token && self.cache[$0.window.key] == nil }
+            if !pending.isEmpty { self.refreshRequests(pending) }
+        }
+    }
+
     // Retire callbacks from captures interrupted by locking, without losing the
     // last usable image (minimized windows cannot be recaptured after unlocking).
     private func suspendCapture() {
+        delayed.removeAll()
         queued.removeAll()
         if activeCapture != nil {
             generation += 1
@@ -194,6 +239,7 @@ final class PreviewImages {
         cache.removeAll()
         observations.removeAll()
         attempted.removeAll()
+        delayed.removeAll()
         queued.removeAll()
         order.removeAll()
         onUpdate?(nil)

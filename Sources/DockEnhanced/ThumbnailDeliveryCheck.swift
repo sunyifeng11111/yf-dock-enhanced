@@ -69,6 +69,32 @@ final class ThumbnailDeliveryCheck: NSObject, NSApplicationDelegate {
                 service.images.setCaptureDemand(active: false)
                 service.images.clear()
             }
+            // A window can disappear from the shareable list for one request
+            // as it returns to the desktop. Neither panel should need reopening.
+            if result == 0 {
+                fixture.orderOut(nil)
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                service.switcher.panel.show(candidates: [candidate], selected: candidate.id, screen: NSScreen.main)
+                service.preview.show(item: DockItem(app: .current, frame: CGRect(x: 400, y: 700, width: 48, height: 48)),
+                                     windows: [window], images: service.images)
+                service.images.setCaptureDemand(active: true)
+                await service.images.refresh([window])?.value
+                let missed = service.images.cache[window.key] == nil
+                fixture.orderFront(nil)
+                for _ in 0..<30 where service.images.cache[window.key] == nil {
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
+                if missed, let image = service.images.cache[window.key],
+                   Self.contains(image, in: service.switcher.panel.panel.contentView),
+                   Self.contains(image, in: service.preview.panel.contentView) {
+                    print("PASS: both panels recovered after a missed screenshot")
+                } else {
+                    print("FAIL: icon placeholder remained after the window returned")
+                    result = 1
+                }
+                service.preview.hide(animated: false)
+                service.switcher.panel.hide()
+            }
             service.stop()
             minimizedTwin.close()
             fixture.close()
