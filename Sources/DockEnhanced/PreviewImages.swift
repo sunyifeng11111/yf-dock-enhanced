@@ -8,7 +8,9 @@ final class PreviewImages {
     // MainActor task alone does not isolate an async nonisolated callee.
     typealias Capture = @MainActor ([AppWindow], @escaping @MainActor () -> Bool,
                                    @escaping @MainActor (WindowKey, NSImage) -> Void) async throws -> Void
-    private(set) var cache: [WindowKey: NSImage] = [:]
+    private var storedImages: [WindowKey: NSImage] = [:]
+    var cache: [WindowKey: NSImage] { permissionGranted ? storedImages : [:] }
+    /// A nil key means all cards need to reread the visible cache.
     var onUpdate: ((WindowKey?) -> Void)?
     private let captureAccess: () -> Bool
     private let sessionAvailable: () -> Bool
@@ -43,6 +45,8 @@ final class PreviewImages {
     private var hasConsumers = true
     private var permissionGranted = true
     private var captureDemand = true
+    private(set) var sessionSuspended = false
+    private var unlockDeadline: TimeInterval?
 
     init(captureAccess: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
          sessionAvailable: @escaping () -> Bool = PreviewImages.isSessionAvailable,
@@ -90,12 +94,43 @@ final class PreviewImages {
     /// A consumer leaving must not erase imagery still used by the other one.
     func updateAvailability(hasConsumers: Bool, captureGranted: Bool) {
         self.hasConsumers = hasConsumers
-        if hasConsumers && !sessionAvailable() {
+        guard hasConsumers else {
+            if sessionSuspended || unlockDeadline != nil || activeCapture != nil || !storedImages.isEmpty || !delayed.isEmpty { clear() }
+            return
+        }
+        guard sessionAvailable() else {
+            if !sessionSuspended {
+                sessionSuspended = true
+                Self.windowCache.removeAll()
+            }
             suspendCapture()
             return
         }
+        // The console can return before capture preflight settles. Only a
+        // witnessed suspension allows this grace period. Repeated polls must
+        // never extend it or expose images while permission is unavailable.
+        if sessionSuspended {
+            sessionSuspended = false
+            if !captureGranted && unlockDeadline == nil { unlockDeadline = now() + 2 }
+        }
+        if let deadline = unlockDeadline {
+            if now() >= deadline {
+                clear()
+            } else if !captureGranted {
+                if permissionGranted {
+                    permissionGranted = false
+                    onUpdate?(nil)
+                }
+                return
+            } else {
+                unlockDeadline = nil
+                permissionGranted = true
+                onUpdate?(nil)
+                return
+            }
+        }
         permissionGranted = captureGranted
-        if (!hasConsumers || !captureGranted) && (activeCapture != nil || !cache.isEmpty || !delayed.isEmpty) { clear() }
+        if !captureGranted && (activeCapture != nil || !storedImages.isEmpty || !delayed.isEmpty) { clear() }
     }
 
     /// Closing a panel stops new screenshots and retires pending callbacks,
@@ -112,15 +147,8 @@ final class PreviewImages {
 
     @discardableResult
     private func refreshRequests(_ requests: [Request]) -> Task<Void, Never>? {
-        guard sessionAvailable() else {
-            suspendCapture()
-            return nil
-        }
-        guard hasConsumers, permissionGranted, captureAccess() else {
-            clear()
-            return nil
-        }
-        guard captureDemand else { return nil }
+        updateAvailability(hasConsumers: hasConsumers, captureGranted: permissionGranted && captureAccess())
+        guard hasConsumers, !sessionSuspended, permissionGranted, captureDemand else { return nil }
         // Observe transitions even while another screenshot is suspended. A
         // visible -> minimized -> visible cycle must also retire the old request.
         let time = now()
@@ -163,13 +191,13 @@ final class PreviewImages {
                   self.observations[key]?.revision == revision,
                   self.observations[key]?.minimized == false else { return }
             delivered.insert(key)
-            self.cache[key] = image
+            self.storedImages[key] = image
             self.attempted[key] = max(self.attempted[key] ?? -.infinity, time)
             self.order.removeAll { $0 == key }
             self.order.append(key)
             while self.order.count > 64 {
                 let evicted = self.order.removeFirst()
-                self.cache.removeValue(forKey: evicted)
+                self.storedImages.removeValue(forKey: evicted)
                 self.onUpdate?(evicted)
             }
             self.onUpdate?(key)
@@ -199,7 +227,9 @@ final class PreviewImages {
                 self.scheduleMissing(missing.map { Request(window: $0.window, isRetry: true) }, after: 0.06)
             }
             // A permission change during capture also clears existing images.
-            if self.sessionAvailable() && self.hasConsumers && self.permissionGranted && !self.captureAccess() { self.clear() }
+            if self.activeCapture == token {
+                self.updateAvailability(hasConsumers: self.hasConsumers, captureGranted: self.captureAccess())
+            }
         }
     }
 
@@ -231,12 +261,14 @@ final class PreviewImages {
     }
 
     func clear() {
+        sessionSuspended = false
+        unlockDeadline = nil
         generation += 1
         activeCapture = nil
         captureTask?.cancel()
         captureTask = nil
         Self.windowCache.removeAll()
-        cache.removeAll()
+        storedImages.removeAll()
         observations.removeAll()
         attempted.removeAll()
         delayed.removeAll()

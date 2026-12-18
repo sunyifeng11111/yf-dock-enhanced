@@ -51,11 +51,12 @@ final class DockService {
     private var hoverPrefetch: (pid: pid_t, since: TimeInterval)?
 
     init(captureAccess: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
+         sessionAvailable: @escaping () -> Bool = PreviewImages.isSessionAvailable,
          accessibilityAccess: @escaping () -> Bool = { AXIsProcessTrusted() }, capture: PreviewImages.Capture? = nil,
          inventoryScan: DockWindowInventory.Scan? = nil) {
         self.captureAccess = captureAccess
         self.accessibilityAccess = accessibilityAccess
-        self.images = capture.map { PreviewImages(captureAccess: captureAccess, capture: $0) } ?? PreviewImages(captureAccess: captureAccess)
+        self.images = PreviewImages(captureAccess: captureAccess, sessionAvailable: sessionAvailable, capture: capture)
         self.inventory = DockWindowInventory(scan: inventoryScan)
         inventory.onUpdate = { [weak self] app, observation in
             guard let self, self.running else { return }
@@ -88,8 +89,15 @@ final class DockService {
         images.onUpdate = { [weak self] key in
             guard let self else { return }
             self.preview.updateImages(self.images)
-            if let key { self.switcher.updatePreviewImage(self.images.cache[key], for: key.switcherID) }
-            else { self.switcher.clearPreviewImages() }
+            if let key {
+                self.switcher.updatePreviewImage(self.images.cache[key], for: key.switcherID)
+            } else if self.images.cache.isEmpty {
+                self.switcher.clearPreviewImages()
+            } else {
+                for (key, image) in self.images.cache {
+                    self.switcher.updatePreviewImage(image, for: key.switcherID)
+                }
+            }
         }
         bindSwitcherImages()
     }
@@ -390,6 +398,9 @@ final class DockService {
     private func tick() {
         guard running else { return }
         refreshImageAvailability()
+        // A locked console cannot provide a reliable window inventory or AX
+        // permission check. Stopping the service here also wipes all previews.
+        guard !images.sessionSuspended else { return }
         guard accessibilityAccess() else { stop(); return }
         refreshSwitcherCapability()
         switcher.checkCommandState(commandIsDown: CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand))

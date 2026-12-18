@@ -27,7 +27,10 @@ final class ThumbnailDeliveryCheck: NSObject, NSApplicationDelegate {
             minimizedTwin.miniaturize(nil)
             fixture.orderFront(nil)
             try? await Task.sleep(nanoseconds: 750_000_000)
-            let service = DockService()
+            var sessionActive = true
+            var preflightReady = true
+            let service = DockService(captureAccess: { preflightReady && CGPreflightScreenCaptureAccess() },
+                                      sessionAvailable: { sessionActive && PreviewImages.isSessionAvailable() })
             let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(fixture.windowNumber)) as? [[String: Any]])?.first
             guard let bounds = info?[kCGWindowBounds as String] as? NSDictionary,
                   let frame = CGRect(dictionaryRepresentation: bounds) else {
@@ -88,6 +91,30 @@ final class ThumbnailDeliveryCheck: NSObject, NSApplicationDelegate {
                    Self.contains(image, in: service.switcher.panel.panel.contentView),
                    Self.contains(image, in: service.preview.panel.contentView) {
                     print("PASS: both panels recovered after a missed screenshot")
+                    // Keep both cards open. Only the session and preflight
+                    // timing are simulated. No second capture can mask a loss.
+                    sessionActive = false
+                    preflightReady = false
+                    service.images.updateAvailability(hasConsumers: true, captureGranted: false)
+                    sessionActive = true
+                    service.images.updateAvailability(hasConsumers: true, captureGranted: false)
+                    let hidden = !Self.contains(image, in: service.switcher.panel.panel.contentView) &&
+                        !Self.contains(image, in: service.preview.panel.contentView)
+                    preflightReady = true
+                    service.images.updateAvailability(hasConsumers: true, captureGranted: CGPreflightScreenCaptureAccess())
+                    if hidden, Self.contains(image, in: service.switcher.panel.panel.contentView),
+                       Self.contains(image, in: service.preview.panel.contentView) {
+                        print("PASS: both cards hide and restore the same screenshot across delayed unlock preflight")
+                    } else {
+                        print("FAIL: one or both cards mishandled the screenshot across unlock")
+                        result = 1
+                    }
+                    let before = deliveries
+                    await service.images.refresh([window])?.value
+                    if deliveries != before + 1 {
+                        print("FAIL: fresh screenshots did not resume after unlock")
+                        result = 1
+                    }
                 } else {
                     print("FAIL: icon placeholder remained after the window returned")
                     result = 1

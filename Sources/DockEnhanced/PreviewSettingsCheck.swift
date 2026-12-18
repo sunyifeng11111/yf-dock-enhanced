@@ -161,7 +161,10 @@ func checkPreviewSettings() async -> Int32 {
     require(restoreImages.cache[sample.key] === picture, "a fresh stable screenshot replaces the placeholder after restoration")
     var sessionActive = true
     var sessionPermission = true
-    let sessionImages = PreviewImages(captureAccess: { sessionPermission }, sessionAvailable: { sessionActive }, capture: { windows, _, publish in
+    var sessionTime: TimeInterval = 0
+    var sessionCaptures = 0
+    let sessionImages = PreviewImages(captureAccess: { sessionPermission }, sessionAvailable: { sessionActive }, now: { sessionTime }, capture: { windows, _, publish in
+        sessionCaptures += 1
         for window in windows { publish(window.key, picture) }
     })
     await sessionImages.refresh([sample])?.value
@@ -171,10 +174,38 @@ func checkPreviewSettings() async -> Int32 {
     await sessionImages.refresh([minimized])?.value
     require(sessionImages.cache[sample.key] === picture, "locking with temporarily unavailable capture retains the thumbnail")
     sessionActive = true
+    // The console can return before the first successful capture preflight.
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: false)
+    sessionTime += 0.3
+    await sessionImages.refresh([sample])?.value
+    require(sessionImages.cache.isEmpty && sessionCaptures == 1, "no thumbnail is shown or captured while unlock permission is unresolved")
     sessionPermission = true
     sessionImages.updateAvailability(hasConsumers: true, captureGranted: true)
     await sessionImages.refresh([minimized])?.value
     require(sessionImages.cache[sample.key] === picture, "unlocking preserves thumbnails for minimized windows that cannot be recaptured")
+    sessionActive = false
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: true)
+    sessionActive = true
+    sessionPermission = false
+    await sessionImages.refresh([sample])?.value
+    sessionTime += 5
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: false)
+    sessionPermission = true
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: true)
+    require(sessionImages.cache.isEmpty, "persistent denial after unlock discards previous images even if access returns later")
+    await sessionImages.refresh([sample])?.value
+    sessionActive = false
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: false)
+    sessionActive = true
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: true)
+    require(sessionImages.cache[sample.key] === picture, "immediate unlock preserves the previous image without another capture")
+    sessionActive = false
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: false)
+    sessionActive = true
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: false)
+    sessionImages.updateAvailability(hasConsumers: false, captureGranted: false)
+    sessionImages.updateAvailability(hasConsumers: true, captureGranted: true)
+    require(sessionImages.cache.isEmpty, "disabling both panels during unlock permanently clears hidden images")
     var captureAllowed = true
     let gate = ControlledImageCapture()
     let revocable = PreviewImages(captureAccess: { captureAllowed }, capture: gate.capture)
