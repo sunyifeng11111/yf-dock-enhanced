@@ -4,17 +4,17 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Dock Enhanced</title>
         <item>
-            <title>0.6.25</title>
-            <pubDate>Fri, 18 Dec 2026 13:19:43 +0800</pubDate>
+            <title>0.6.26</title>
+            <pubDate>Sun, 20 Dec 2026 01:47:52 +0800</pubDate>
             <link>https://github.com/sunyifeng11111/yf-dock-enhanced/releases</link>
-            <sparkle:version>36</sparkle:version>
-            <sparkle:shortVersionString>0.6.25</sparkle:shortVersionString>
+            <sparkle:version>37</sparkle:version>
+            <sparkle:shortVersionString>0.6.26</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/sunyifeng11111/yf-dock-enhanced/releases/download/v0.6.25/Dock-Enhanced-0.6.25-macOS-arm64.dmg" length="2776485" type="application/octet-stream" sparkle:edSignature="fRSYjjfSJ7s/e2Xa1hpT8ey2WKFteiEunADch5RnFXruhIGCUDepVENMHUgmvdukg9MgKjLRp1VaAdUbXynGAg=="></enclosure>
+            <enclosure url="https://github.com/sunyifeng11111/yf-dock-enhanced/releases/download/v0.6.26/Dock-Enhanced-0.6.26-macOS-arm64.dmg" length="2820478" type="application/octet-stream" sparkle:edSignature="QF59gOlg7MsynrZTzY0kCqZfJRIoakFEQ/5QUgT+e0v4iM9y8dkFcWub0WMUKWV5UbG3jtpYkzWYMHzOyT+bCA=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: /RJaybjdQXifmij13lWEgpIHtyOtWcGoJZwvAj/pZsHi6atE8UvclhZbZAxeV/8YZ4ve6ZTkwJLWua8SMojGBQ==
+edSignature: 0jgyt26tUxnqb+RKtEhfH8T1mA/pytiBNCUxNywgbgby1wS6+HeSUWYG2YDuoEZ4Wj+zTqsJvXqVnG1e/SVWCw==
 length: 1246
 -->
