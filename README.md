@@ -25,7 +25,7 @@ This includes sibling windows of the same app, all displays, and ordinary Spaces
 
 ### Hover over the Dock to find your window
 
-Have several windows open in one app? Hover over its Dock icon to see thumbnails and titles, then click a preview to switch. Previews appear after **0.4 seconds** by default; you can adjust the delay in settings.
+Have several windows open in one app? Hover over its Dock icon to see thumbnails and titles, then click a preview to switch. The first preview opens after **0.2 seconds** by default. Choose a delay from 0.1 to 1.5 seconds in Settings. Once a preview opens, moving directly to another Dock icon skips the delay.
 
 ![Dock preview showing two Google Chrome windows side by side](docs/images/dock-preview-multiple.png)
 
@@ -35,7 +35,7 @@ A single window gets a compact preview layout.
 
 ### Switch between windows with Command+Tab
 
-Each card represents one window. Multiple windows from the same app appear separately, including minimized windows and windows belonging to hidden apps. Quickly press and release `⌘ Tab` to return to the previous window, or hold Command to open the panel and keep browsing.
+Each card represents one window. Multiple windows from the same app appear separately, including minimized windows and windows belonging to hidden apps. Quickly press and release `⌘ Tab` to return to the previous window, or hold Command to open the panel and keep browsing. Existing thumbnails stay fixed while the panel is open. Missing thumbnails can still appear.
 
 ![Window switcher showing thumbnails, titles, and minimized states across apps](docs/images/window-switcher.png)
 
@@ -107,8 +107,8 @@ When an update is found, choose **Download and Update**, **Later**, or **Skip Th
 
 ## Privacy and compatibility
 
-- **Thumbnails on demand**: Screenshots are taken only while a Dock preview or window switcher panel is visible. Closing the panels pauses capture and retains the memory cache. Full-screen video, ordinary idle use, and quick switching without opening the panel do not request screenshots. System Screen Recording authorization stays enabled; macOS controls when its capture indicator disappears.
-- **Local window processing**: Window features work locally. Update checks fetch a signed feed over HTTPS, and approved updates download from GitHub and its delivery network. No usage analytics, window content, titles, typed text, or thumbnails are uploaded. Thumbnails stay in memory, with a maximum of 64 cached images. Window titles and usage history are not written to disk. Stopping image services, revoking Screen Recording permission, or quitting clears the image cache.
+- **Background thumbnails**. With Screen Recording permission and either preview feature enabled, the app captures windows at startup, on discovery, on focus loss and after wake. It retries missing images, refreshes open Dock previews and updates stale thumbnails after the switcher closes. macOS may show its recording indicator even with both panels closed.
+- **Local window processing**: Window features work locally. Update checks fetch a signed feed over HTTPS, and approved updates download from GitHub and its delivery network. No usage analytics, window content, titles, typed text, or thumbnails are uploaded. Thumbnails stay in memory. The cache prioritizes minimized windows when it needs to free memory. Window titles and usage history are not written to disk. Stopping image services, revoking Screen Recording permission, or quitting clears the image cache.
 - **Minimized windows**: Previews use the last cached image. If none is available, they show the app icon and window title.
 - **Native Dock interactions**: Right-clicking, dragging, and clicks with modifier keys retain system behavior. Click-to-minimize does not handle full-screen windows or windows that cannot be minimized.
 - **Shortcut availability**: The app leaves system Command+Tab in place when control permissions are missing, event monitoring is unavailable, or Secure Input is active. Shortcut handling does not read or record typed text.

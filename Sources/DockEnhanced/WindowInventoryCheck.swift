@@ -75,16 +75,14 @@ final class WindowInventoryCheck: NSObject, NSApplicationDelegate {
             var revealed = true
             var didSelect = false
             var selectedKey: WindowKey?
-            if select, self.service.preview.isVisible, self.service.preview.app?.processIdentifier == app.processIdentifier {
+            if select, self.service.preview.isVisible, self.service.preview.app?.processIdentifier == app.processIdentifier,
+               let click = self.service.preview.cardCenterForCheck(at: self.service.preview.windowKeys.count - 1) {
                 let original = self.service.preview.onSelect
                 self.service.preview.onSelect = { window, selectedApp in
                     didSelect = selectedApp.processIdentifier == app.processIdentifier
                     selectedKey = window.key
                     original?(window, selectedApp)
                 }
-                let frame = self.service.preview.panel.frame
-                let index = max(0, self.service.preview.windowKeys.count - 1)
-                let click = quartzPoint(CGPoint(x: frame.minX + 12 + CGFloat(index) * 244 + 117, y: frame.minY + 100))
                 CGWarpMouseCursorPosition(click)
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: click, mouseButton: .left)?.post(tap: .cghidEventTap)
                 try? await Task.sleep(nanoseconds: 100_000_000)

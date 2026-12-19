@@ -15,7 +15,12 @@ struct SwitcherCandidate {
 
 private func switcherFocusChanged(_ observer: AXObserver, _ element: AXUIElement, _ notification: CFString, _ context: UnsafeMutableRawPointer?) {
     guard let context else { return }
-    Unmanaged<NativeWindowSwitcher>.fromOpaque(context).takeUnretainedValue().observeActualFocus()
+    let switcher = Unmanaged<NativeWindowSwitcher>.fromOpaque(context).takeUnretainedValue()
+    if notification as String == kAXWindowCreatedNotification {
+        switcher.refreshCandidates()
+    } else {
+        switcher.observeActualFocus()
+    }
 }
 
 /// Translates native input and observed focus into one selection workflow. No
@@ -26,15 +31,9 @@ final class NativeWindowSwitcher {
     private(set) var workflow = WindowSwitcher()
     private(set) var candidates: [SwitcherCandidate] = []
     var onCandidatesChanged: (([SwitcherCandidate]) -> Void)?
-    /// Called with `true` once a selection's cards exist and `false` when it ends.
     var onSelectionChanged: ((Bool) -> Void)?
-    /// Whether the cards' screenshots are current enough to reveal the chooser.
-    var isReadyToReveal: (() -> Bool)?
-    /// Longest the chooser waits for screenshots beyond the quick-switch interval.
-    /// Kept short: opening promptly matters more than every card being current;
-    /// late screenshots dissolve in.
-    static let imageWaitLimit = 0.05
-    private var revealDeadline = 0.0
+    var onFocusLost: ((AppWindow) -> Void)?
+    private var lastFocused: AppWindow?
     private var focusedWindows: [pid_t: SwitcherWindowID] = [:]
     private var sessionCandidates: [SwitcherCandidate] = []
     private let scanner = WindowController()
@@ -113,7 +112,9 @@ final class NativeWindowSwitcher {
                 // Only an actual foreground observation records use. Background
                 // focused attributes and accepted activation requests do not.
                 if foregroundPID == NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                   let pid = foregroundPID, let focused = focused[pid] { self.workflow.observeFocus(focused) }
+                   let pid = foregroundPID, let focused = focused[pid] {
+                    self.recordFocus(focused, in: result.map(\.window))
+                }
                 self.workflow.updateAvailableWindows(result.map(\.id))
                 if let snapshot = self.workflow.snapshot {
                     let byID = Dictionary(result.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -137,9 +138,18 @@ final class NativeWindowSwitcher {
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
                       let focused else { return }
                 self.focusedWindows[app.processIdentifier] = focused
-                self.workflow.observeFocus(focused)
+                self.recordFocus(focused, in: windows)
             }
         }
+    }
+
+    private func recordFocus(_ id: SwitcherWindowID, in windows: [AppWindow]) {
+        workflow.observeFocus(id)
+        guard let current = windows.first(where: { $0.key.switcherID == id }) else { return }
+        if let previous = lastFocused, previous.key != current.key {
+            onFocusLost?(candidates.first(where: { $0.window.key == previous.key })?.window ?? previous)
+        }
+        lastFocused = current
     }
 
     private func updateFocusObservers(_ apps: [NSRunningApplication]) {
@@ -152,6 +162,7 @@ final class NativeWindowSwitcher {
             guard AXObserverCreate(app.processIdentifier, switcherFocusChanged, &observer) == .success, let observer else { continue }
             let element = AXUIElementCreateApplication(app.processIdentifier)
             guard AXObserverAddNotification(observer, element, kAXFocusedWindowChangedNotification as CFString, Unmanaged.passUnretained(self).toOpaque()) == .success else { continue }
+            AXObserverAddNotification(observer, element, kAXWindowCreatedNotification as CFString, Unmanaged.passUnretained(self).toOpaque())
             focusObservers[app.processIdentifier] = observer
             CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
@@ -199,7 +210,6 @@ final class NativeWindowSwitcher {
                 let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
                 let current = pid.flatMap { focusedWindows[$0] }
                 let began = ProcessInfo.processInfo.systemUptime
-                revealDeadline = began + 0.12 + Self.imageWaitLimit
                 workflow.begin(candidates: candidates.map(\.descriptor), current: current, reverse: event.flags.contains(.maskShift), time: began)
                 if let snapshot = workflow.snapshot {
                     let byID = Dictionary(candidates.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -210,14 +220,12 @@ final class NativeWindowSwitcher {
                     // the no-flash interval is still running.
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.sessionGeneration == selectionGeneration, self.isSelecting else { return }
-                        // Screenshots start here, during the no-flash interval and
-                        // before building cards, so cards can open with current content.
+                        // Seed the cards from cache and request only missing thumbnails.
                         self.onSelectionChanged?(true)
                         guard self.sessionGeneration == selectionGeneration, self.isSelecting else { return }
                         self.panel.prepareContent(candidates: self.sessionCandidates, screen: self.sessionScreen, availableFrame: self.screenVisibleFrame(self.sessionScreen))
                     }
                     scheduleReveal(selectionGeneration, after: 0.12)
-                    onCandidatesChanged?(sessionCandidates)
                 }
             } else { workflow.advance(reverse: event.flags.contains(.maskShift)) }
             swallowedKeys.insert(code)
@@ -271,6 +279,7 @@ final class NativeWindowSwitcher {
         cancel()
         candidates = []
         focusedWindows = [:]
+        lastFocused = nil
         workflow = WindowSwitcher()
         swallowedKeys.removeAll()
         swallowMouseUp = false
@@ -307,10 +316,6 @@ final class NativeWindowSwitcher {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.sessionGeneration == selectionGeneration, self.isSelecting else { return }
             let time = ProcessInfo.processInfo.systemUptime
-            if time < self.revealDeadline, self.isReadyToReveal?() == false {
-                self.scheduleReveal(selectionGeneration, after: 1.0 / 60)
-                return
-            }
             self.workflow.advanceTime(to: time)
             self.render()
         }
@@ -443,6 +448,8 @@ final class WindowSwitcherPanel {
     var onVisibilityChanged: (() -> Void)?
     private var cards: [SwitcherWindowID: SwitcherCard] = [:]
     private var images: [SwitcherWindowID: NSImage] = [:]
+    // Pin each card's first usable picture for this presentation, including layout rebuilds.
+    private var displayed: [SwitcherWindowID: NSImage] = [:]
     private var scroll: NSScrollView?
     private(set) var columns = 1
     private(set) var windowIDs: [SwitcherWindowID] = []
@@ -475,7 +482,8 @@ final class WindowSwitcherPanel {
         cards = [:]
         for (index, candidate) in candidates.enumerated() {
             let card = SwitcherCard(candidate: candidate, frame: CGRect(x: CGFloat(index % columns) * 244, y: CGFloat(index / columns) * 200, width: 234, height: 190))
-            card.update(image: images[candidate.id])
+            if panel.isVisible, displayed[candidate.id] == nil { displayed[candidate.id] = images[candidate.id] }
+            card.update(image: displayed[candidate.id] ?? images[candidate.id])
             document.addSubview(card)
             cards[candidate.id] = card
         }
@@ -496,6 +504,7 @@ final class WindowSwitcherPanel {
         if self.selected != selected || !wasVisible || rebuilt, let card = cards[selected] { card.scrollToVisible(card.bounds) }
         self.selected = selected
         if !wasVisible {
+            displayed = images.filter { cards[$0.key] != nil }
             panel.alphaValue = 0
             panel.orderFrontRegardless()
             onVisibilityChanged?()
@@ -518,15 +527,21 @@ final class WindowSwitcherPanel {
 
     func updatePreviewImage(_ image: NSImage?, for windowID: SwitcherWindowID) {
         images[windowID] = image
+        if panel.isVisible, cards[windowID] != nil {
+            guard displayed[windowID] == nil else { return }
+            displayed[windowID] = image
+        }
         cards[windowID]?.update(image: image)
     }
     func clearPreviewImages() {
         images = [:]
+        displayed = [:]
         for card in cards.values { card.update(image: nil) }
     }
     func hide() {
         let wasVisible = panel.isVisible
         panel.orderOut(nil)
+        displayed = [:]
         windowIDs = []; cards = [:]; scroll = nil; selected = nil; layoutFrame = nil
         panel.contentView = nil
         if wasVisible { onVisibilityChanged?() }

@@ -38,9 +38,13 @@ final class WindowSwitcherThumbnailRecoveryCheck: NSObject, NSApplicationDelegat
                     await pause(0.3)
                 }
                 let pids = Set(apps.map(\.processIdentifier))
-                let delivery = service.switcher.onCandidatesChanged
                 service.switcher = NativeWindowSwitcher(controller: service.controller, applicationFilter: { pids.contains($0.processIdentifier) })
-                service.switcher.onCandidatesChanged = delivery
+                let visibility = service.switcher.panel.onVisibilityChanged
+                service.switcher.panel.onVisibilityChanged = { [weak self = self] in
+                    visibility?()
+                    guard let self, self.service.switcher.panel.panel.isVisible else { return }
+                    self.openingImages = self.service.images.cache
+                }
                 service.configure(previewsEnabled: false, clickEnabled: false, switcherEnabled: true)
                 try require(service.switcherAvailable, "native shortcut interception is available")
                 let original = apps.flatMap { app in service.controller.windows(of: app).map { SwitcherCandidate(window: $0, app: app) } }
@@ -49,13 +53,12 @@ final class WindowSwitcherThumbnailRecoveryCheck: NSObject, NSApplicationDelegat
                     if service.switcher.candidates.count == original.count { break }
                     await pause(0.1)
                 }
-                try await openChooser()
                 for _ in 0..<30 {
                     if original.allSatisfy({ service.images.cache[$0.window.key] != nil }) { break }
-                    service.images.refresh(original.map(\.window))
                     await pause(0.1)
                 }
-                try require(original.allSatisfy { service.images.cache[$0.window.key] != nil }, "all windows have real thumbnails before minimizing")
+                try require(original.allSatisfy { service.images.cache[$0.window.key] != nil }, "all windows have real thumbnails before the first Command+Tab")
+                try await openChooser()
                 key(53); command(false); await pause(0.1)
                 try await checkUnavailableOwner(apps[0], expected: original)
                 let cycles = CommandLine.arguments.contains("--stress") ? 10 : 1
@@ -100,7 +103,8 @@ final class WindowSwitcherThumbnailRecoveryCheck: NSObject, NSApplicationDelegat
                 }
                 await pause(1)
                 service.switcher.refreshCandidates(); await pause(0.3)
-                try require(!service.switcher.candidates.contains { $0.id == closed.id }, "a genuinely closed window is still removed")
+                try require(!service.switcher.candidates.contains { $0.id == closed.id } && service.images.cache[closed.window.key] == nil,
+                            "a genuinely closed window releases its thumbnail")
                 apps.last?.terminate()
                 await pause(0.8)
                 service.switcher.refreshCandidates(); await pause(0.3)
@@ -131,6 +135,7 @@ final class WindowSwitcherThumbnailRecoveryCheck: NSObject, NSApplicationDelegat
         key(53); command(false); await pause(0.1)
     }
 
+    private var openingImages: [WindowKey: NSImage] = [:]
     @MainActor private func openChooser() async throws {
         command(true); key(48); await pause(0.24)
         try require(service.switcher.isSelecting && service.switcher.panel.panel.isVisible, "actual Command+Tab opens the chooser")
@@ -139,7 +144,7 @@ final class WindowSwitcherThumbnailRecoveryCheck: NSObject, NSApplicationDelegat
         let ids = Set(service.switcher.panel.windowIDs)
         for (index, candidate) in expected.enumerated() {
             try require(ids.contains(candidate.id), "\(context): card \(index + 1) is present")
-            guard let image = service.images.cache[candidate.window.key] else { throw failure("\(context): cached thumbnail \(index + 1) disappeared") }
+            guard service.images.cache[candidate.window.key] != nil, let image = openingImages[candidate.window.key] else { throw failure("\(context): cached thumbnail \(index + 1) disappeared") }
             try require(contains(image, in: service.switcher.panel.panel.contentView), "\(context): thumbnail \(index + 1) is displayed")
         }
     }

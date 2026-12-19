@@ -36,7 +36,6 @@ final class DockService {
     private var source: CFRunLoopSource?
     private var timer: Timer?
     private var hovered: DockItem?
-    private var lastInside = Date.distantPast
     private var lastRefresh = Date.distantPast
     private var lastCapture = Date.distantPast
     private var lastCleanup = Date.distantPast
@@ -45,10 +44,11 @@ final class DockService {
     private var hoverPolicy = PreviewHoverPolicy()
     private var contextMenuInteraction = false
     private var contextMenuStarted = Date.distantPast
-    // Screenshots begin when a presentation becomes likely (Command+Tab press,
-    // Dock hover) so panels open with current content. Both end with it.
-    private var switcherImagesSince: TimeInterval?
-    private var hoverPrefetch: (pid: pid_t, since: TimeInterval)?
+    private var hoverPrefetch: pid_t?
+    private var sleeping = false
+    private var refreshAfterWake = false
+    private var accessibilityDeadline: TimeInterval?
+    private var powerObservers: [NSObjectProtocol] = []
 
     init(captureAccess: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
          sessionAvailable: @escaping () -> Bool = PreviewImages.isSessionAvailable,
@@ -75,7 +75,7 @@ final class DockService {
             // within the normal one-second preview refresh interval. A hover
             // prefetch for this application already supplied it.
             let prefetched = self.preview.isVisible && self.hoverPrefetch != nil &&
-                self.hoverPrefetch?.pid == self.preview.app?.processIdentifier
+                self.hoverPrefetch == self.preview.app?.processIdentifier
             self.lastCapture = prefetched ? Date() : .distantPast
             if self.preview.isVisible { self.hoverPrefetch = nil }
         }
@@ -100,41 +100,70 @@ final class DockService {
             }
         }
         bindSwitcherImages()
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification] {
+            powerObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.sleeping = name == NSWorkspace.willSleepNotification
+                guard self.running else { return }
+                self.images.suspendForLock()
+                self.refreshAfterWake = true
+                if !self.sleeping { self.tick() }
+            })
+        }
+    }
+
+    deinit {
+        for observer in powerObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 
     private func bindSwitcherImages() {
         switcher.panel.onVisibilityChanged = { [weak self] in
             guard let self else { return }
             self.refreshImageDemand()
-            // A keyboard selection requested its screenshots when it began.
-            if self.running, self.switcherEnabled, self.switcher.panel.panel.isVisible, self.switcherImagesSince == nil {
-                self.publishSwitcherImages()
-                self.refreshSwitcherImages(self.switcher.candidates)
-            }
+            guard self.running, self.switcherEnabled, !self.switcher.isSelecting,
+                  self.switcher.panel.panel.isVisible else { return }
+            self.publishSwitcherImages()
         }
         switcher.onSelectionChanged = { [weak self] active in
             guard let self else { return }
-            self.switcherImagesSince = nil
             self.refreshImageDemand()
-            guard active, self.running, self.switcherEnabled, self.switcher.isSelecting else { return }
-            self.switcherImagesSince = self.images.currentTime
-            self.publishSwitcherImages()
-            self.images.refresh(self.switcher.selectionCandidates.map(\.window))
+            guard self.running, self.switcherEnabled else { return }
+            if active {
+                self.publishSwitcherImages()
+                self.fillMissingCards(self.switcher.selectionCandidates)
+            } else {
+                // A release can arrive inside the keyboard event tap.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.running, self.switcherEnabled, !self.switcher.isSelecting else { return }
+                    self.images.preload(self.switcher.candidates.map(\.window), for: .presentationEnded)
+                }
+            }
         }
-        switcher.isReadyToReveal = { [weak self] in
-            guard let self, let since = self.switcherImagesSince else { return true }
-            return self.images.hasFreshImages(for: self.switcher.selectionCandidates.map(\.window), since: since)
+        switcher.onFocusLost = { [weak self] previous in
+            guard let self, self.running, !self.sleeping else { return }
+            self.images.preload([previous], for: .focusLost)
         }
         switcher.onCandidatesChanged = { [weak self] candidates in
-            guard let self, self.running, self.switcherEnabled, self.switcher.panel.panel.isVisible else { return }
-            self.publishSwitcherImages()
-            self.refreshSwitcherImages(candidates)
+            guard let self, self.running, !self.sleeping, !self.images.sessionSuspended,
+                  self.previewsEnabled || self.switcherEnabled else { return }
+            let windows = candidates.map(\.window)
+            self.images.retireClosedWindows(keeping: WindowIdentityRegistry.shared.knownKeys().union(windows.map(\.key)))
+            if self.switcherEnabled && self.switcher.panel.panel.isVisible {
+                self.publishSwitcherImages()
+            }
+            if self.refreshAfterWake && self.captureAccess() {
+                self.refreshAfterWake = false
+                self.images.preload(windows, for: .wake)
+            } else {
+                self.images.preload(windows, for: .inventory)
+            }
         }
     }
 
-    private func refreshSwitcherImages(_ candidates: [SwitcherCandidate]) {
-        let presented = Set(switcher.panel.windowIDs)
-        images.refresh(candidates.filter { presented.contains($0.id) }.map(\.window))
+    private func fillMissingCards(_ candidates: [SwitcherCandidate]) {
+        let missing = candidates.map(\.window).filter { images.cache[$0.key] == nil }
+        if !missing.isEmpty { images.refresh(missing) }
     }
 
     private func refreshImageDemand() {
@@ -143,14 +172,21 @@ final class DockService {
     }
 
     private func publishSwitcherImages() {
-        if images.cache.isEmpty { switcher.clearPreviewImages(); return }
         for candidate in switcher.candidates {
             switcher.updatePreviewImage(images.cache[candidate.window.key], for: candidate.id)
         }
     }
 
     private func refreshImageAvailability() {
-        images.updateAvailability(hasConsumers: running && (previewsEnabled || switcherEnabled), captureGranted: captureAccess())
+        let consumers = running && (previewsEnabled || switcherEnabled)
+        if sleeping && consumers { images.suspendForLock(); return }
+        let suspended = images.sessionSuspended
+        images.updateAvailability(hasConsumers: consumers, captureGranted: captureAccess())
+        if suspended && !images.sessionSuspended && consumers {
+            accessibilityDeadline = ProcessInfo.processInfo.systemUptime + 15
+            refreshAfterWake = true
+            lastSwitcherRefresh = .distantPast
+        }
         refreshImageDemand()
     }
 
@@ -158,7 +194,7 @@ final class DockService {
         self.shakeEnabled = shakeEnabled
         shake.setEnabled(shakeEnabled)
         shake.onChange = { [weak self] in self?.inventory.invalidateAll() }
-        if self.switcherEnabled != switcherEnabled {
+        if self.switcherEnabled != switcherEnabled || (self.previewsEnabled && !previewsEnabled && !switcherEnabled) {
             switcher.stop()
             lastSwitcherRefresh = .distantPast
         }
@@ -226,7 +262,9 @@ final class DockService {
         contextMenuInteraction = false
         hovered = nil
         hoverPrefetch = nil
-        switcherImagesSince = nil
+        refreshAfterWake = false
+        accessibilityDeadline = nil
+        lastSwitcherRefresh = .distantPast
         prepared.removeAll()
         preview.hide()
         images.clear()
@@ -251,6 +289,7 @@ final class DockService {
         }
         if !accessibilityAccess() { invalidateSwitcherCapability(reason: "需要辅助功能权限") }
         if event.getIntegerValueField(.eventSourceUserData) == replayMarker { return Unmanaged.passUnretained(event) }
+        if type == .mouseMoved, preview.isVisible { trackPreviewPointer(event.location) }
         shake.observe(type: type, event: event)
         if switcherAvailable, accessibilityAccess(), switcher.handle(type: type, event: event) {
             preview.hide(animated: false)
@@ -400,17 +439,27 @@ final class DockService {
         refreshImageAvailability()
         // A locked console cannot provide a reliable window inventory or AX
         // permission check. Stopping the service here also wipes all previews.
-        guard !images.sessionSuspended else { return }
-        guard accessibilityAccess() else { stop(); return }
+        guard !sleeping, !images.sessionSuspended else { return }
+        guard accessibilityAccess() else {
+            if let deadline = accessibilityDeadline, ProcessInfo.processInfo.systemUptime < deadline { return }
+            stop()
+            return
+        }
+        accessibilityDeadline = nil
         refreshSwitcherCapability()
         switcher.checkCommandState(commandIsDown: CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand))
         guard pending == nil else { return }
         let now = Date()
-        if switcherAvailable, now.timeIntervalSince(lastSwitcherRefresh) > 0.8 {
+        if now.timeIntervalSince(lastSwitcherRefresh) > 0.8, switcherAvailable || (previewsEnabled && captureAccess()) {
             lastSwitcherRefresh = now
             switcher.refreshCandidates()
         }
-        if switcher.isSelecting { preview.hide(animated: false); return }
+        if switcher.isSelecting {
+            hoverPolicy.leaveIcon()
+            endHoverPrefetch()
+            preview.hide(animated: false)
+            return
+        }
         if now.timeIntervalSince(lastRefresh) > 0.4 {
             lastRefresh = now
             if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() {
@@ -429,7 +478,7 @@ final class DockService {
         }
         if let item = locator.item(at: pointer) {
             hoverPolicy.hover(appID: item.app.processIdentifier, time: now.timeIntervalSinceReferenceDate)
-            lastInside = now
+            preview.cancelDismissal()
             let pid = item.app.processIdentifier
             if pid != hovered?.app.processIdentifier {
                 hovered = item
@@ -438,25 +487,26 @@ final class DockService {
                 inventory.refresh(item.app)
             }
             let time = now.timeIntervalSinceReferenceDate
-            if previewsEnabled, !preview.isVisible, hoverPrefetch == nil,
-               hoverPolicy.allowsPreview(appID: pid, time: time, delay: 0, menuOpen: contextMenuInteraction),
-               let windows = prepared[pid] {
-                hoverPrefetch = (pid, images.currentTime)
-                refreshImageDemand()
-                images.refresh(windows)
-            }
-            if previewsEnabled, hoverPolicy.allowsPreview(appID: pid, time: time, delay: PreviewPreferences.hoverDelay, menuOpen: contextMenuInteraction),
-               let windows = prepared[pid], preview.isVisible || hoverPreviewReady(pid: pid, windows: windows) {
-                refreshPreview(item: item, windows: windows)
+            if previewsEnabled, hoverPolicy.allowsPreview(appID: pid, time: time, delay: 0, menuOpen: contextMenuInteraction) {
+                // Reuse the last full scan while the Dock-specific AX request is in flight.
+                let windows = prepared[pid] ?? switcher.candidates.compactMap { $0.id.pid == pid ? $0.window : nil }
+                if !windows.isEmpty, !preview.isVisible, hoverPrefetch == nil {
+                    hoverPrefetch = pid
+                    refreshImageDemand()
+                    images.refresh(windows)
+                }
+                if hoverPolicy.allowsPreview(appID: pid, time: time, delay: PreviewPreferences.hoverDelay(), menuOpen: contextMenuInteraction) {
+                    refreshPreview(item: item, windows: windows)
+                }
             }
         } else if preview.containsPointer(pointer) {
-            lastInside = now
+            preview.cancelDismissal()
         } else {
             hoverPolicy.leaveIcon()
-            if !preview.isVisible { endHoverPrefetch() }
-            if now.timeIntervalSince(lastInside) > 0.25 {
+            if preview.isVisible {
+                trackPreviewPointer(pointer)
+            } else {
                 hovered = nil
-                preview.hide()
                 endHoverPrefetch()
             }
         }
@@ -470,14 +520,17 @@ final class DockService {
         }
     }
 
-    private func hoverPreviewReady(pid: pid_t, windows: [AppWindow]) -> Bool {
-        guard let hoverPrefetch, hoverPrefetch.pid == pid else { return true }
-        return images.hasFreshImages(for: windows, since: hoverPrefetch.since) ||
-            images.currentTime - hoverPrefetch.since >= PreviewPreferences.hoverDelay + Self.hoverImageWaitLimit
+    private func trackPreviewPointer(_ point: CGPoint) {
+        preview.trackPointer(point) { [weak self] in
+            guard let self else { return false }
+            let current = quartzPoint(NSEvent.mouseLocation)
+            guard !self.preview.containsPointer(current), self.locator.item(at: current) == nil else { return false }
+            self.hoverPolicy.leaveIcon()
+            self.hovered = nil
+            self.endHoverPrefetch()
+            return true
+        }
     }
-
-    /// The hover delay already covers most screenshots; this bounds slow ones.
-    private static let hoverImageWaitLimit = 0.2
 
     private func endHoverPrefetch() {
         guard hoverPrefetch != nil else { return }
@@ -489,6 +542,7 @@ final class DockService {
         if windows.isEmpty { preview.hide() }
         else if !preview.isVisible || preview.windowKeys != windows.map(\.key) {
             preview.show(item: item, windows: windows, images: images)
+            hoverPolicy.previewOpened()
         } else {
             preview.updateWindows(windows, images: images)
         }

@@ -1,9 +1,10 @@
 import SwiftUI
 
 enum PreviewPreferences {
-    static var hoverDelay: Double {
-        let value = UserDefaults.standard.object(forKey: "hoverDelay") as? Double ?? 0.40
-        return min(1.5, max(0.4, value))
+    static let delayRange = 0.1...1.5
+    static func hoverDelay(in defaults: UserDefaults = .standard) -> Double {
+        let value = defaults.object(forKey: "hoverDelay") as? Double ?? 0.2
+        return min(delayRange.upperBound, max(delayRange.lowerBound, value))
     }
 }
 
@@ -63,7 +64,7 @@ final class SettingsModel: ObservableObject {
             ?? defaults.object(forKey: "enabled") as? Bool ?? true
         switcherEnabled = defaults.object(forKey: "switcherEnabled") as? Bool ?? true
         shakeEnabled = defaults.object(forKey: "shakeEnabled") as? Bool ?? true
-        delay = min(1.5, max(0.4, defaults.object(forKey: "hoverDelay") as? Double ?? 0.40))
+        delay = PreviewPreferences.hoverDelay(in: defaults)
         hideMenuBarIcon = defaults.bool(forKey: "hideMenuBarIcon")
     }
 }
@@ -239,26 +240,26 @@ struct SettingsView: View {
 
     @ViewBuilder private var dockSettings: some View {
         VStack(spacing: 0) {
-            settingToggle(L("悬停预览"), detail: L("停留在 Dock 图标上，预览并选择窗口。"), symbol: "rectangle.on.rectangle", isOn: $model.previewEnabled,
+            settingToggle(L("悬停预览"), detail: L("首次悬停后显示预览，移到其他图标时直接切换。"), symbol: "rectangle.on.rectangle", isOn: $model.previewEnabled,
                           needsPermission: model.previewEnabled && (!model.accessibilityGranted || !model.captureGranted), identifier: "settings.preview")
             if model.previewEnabled {
                 groupDivider
                 VStack(alignment: .leading, spacing: SettingsDesign.small) {
                     HStack {
-                        Text(L("预览停留时间")).font(SettingsDesign.body)
+                        Text(L("首次悬停延迟")).font(SettingsDesign.body)
                         Spacer()
                         Text(String(format: L("%.2f 秒"), model.delay))
                             .font(SettingsDesign.body.monospacedDigit()).foregroundStyle(palette.accent)
                             .padding(.horizontal, SettingsDesign.small).padding(.vertical, 4)
                             .background(palette.selection, in: RoundedRectangle(cornerRadius: 6))
                     }
-                    Slider(value: $model.delay, in: 0.4...1.5, step: 0.05)
-                        .controlSize(.regular).accessibilityLabel(L("预览停留时间"))
+                    Slider(value: $model.delay, in: PreviewPreferences.delayRange, step: 0.05)
+                        .controlSize(.regular).accessibilityLabel(L("首次悬停延迟"))
                         .accessibilityValue(String(format: L("%.2f 秒"), model.delay))
                     HStack {
-                        Text(String(format: L("%.2f 秒"), 0.4))
+                        Text(String(format: L("%.2f 秒"), PreviewPreferences.delayRange.lowerBound))
                         Spacer()
-                        Text(String(format: L("%.2f 秒"), 1.5))
+                        Text(String(format: L("%.2f 秒"), PreviewPreferences.delayRange.upperBound))
                     }.font(SettingsDesign.caption).foregroundStyle(palette.secondary)
                 }.padding(SettingsDesign.inset)
             }
@@ -297,7 +298,7 @@ struct SettingsView: View {
         }
         VStack(alignment: .leading, spacing: SettingsDesign.small) {
             sectionTitle(L("缩略图与隐私"))
-            Text(L("屏幕录制仅用于缩略图；未授权时仍可使用图标和标题切换窗口。最小化窗口使用最近缓存，并标注“已最小化”。"))
+            Text(L("启用预览或窗口切换后，应用会在后台更新缩略图，仅保存在内存中。最小化窗口使用上次画面。未授权时仍可用图标和标题切换。"))
                 .font(SettingsDesign.body).foregroundStyle(palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -324,7 +325,7 @@ struct SettingsView: View {
             VStack(spacing: 0) {
                 permission(L("辅助功能"), detail: L("识别 Dock 图标与切换快捷键，操作你选择的窗口。"), symbol: "hand.point.up.left", granted: model.accessibilityGranted, action: requestAccessibility)
                 groupDivider
-                permission(L("屏幕录制"), detail: L("用于悬停预览与窗口切换的缩略图；不影响图标和标题切换。"), symbol: "rectangle.on.rectangle", granted: model.captureGranted, action: requestCapture)
+                permission(L("屏幕录制"), detail: L("后台更新预览和切换器缩略图，系统可能显示录屏指示器。"), symbol: "rectangle.on.rectangle", granted: model.captureGranted, action: requestCapture)
             }.settingsGroup()
             Text(L("若授权后仍未生效，请退出并重新打开应用。"))
                 .settingsFootnote()

@@ -19,6 +19,11 @@ func checkPreviewSettings() async -> Int32 {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     let fresh = SettingsModel(defaults: defaults)
+    require(fresh.delay == 0.2, "initial hover defaults to 200 ms")
+    fresh.delay = 0.1
+    require(SettingsModel(defaults: defaults).delay == 0.1, "the shortest hover delay survives reopening")
+    fresh.delay = 0.4
+    require(PreviewPreferences.hoverDelay(in: defaults) == 0.4, "explicit delays from earlier versions are preserved")
     require(fresh.switcherEnabled && fresh.previewEnabled && fresh.clickEnabled, "new installations enable all three independent features")
     require(fresh.shakeEnabled, "window shake is enabled independently on first launch")
     defaults.set(false, forKey: "enabled")
@@ -85,6 +90,23 @@ func checkPreviewSettings() async -> Int32 {
                               state: WindowState(id: 501, minimized: true, canMinimize: true, fullScreen: false))
     await images.refresh([minimized])?.value
     require(images.cache[minimized.key] === picture, "minimized windows retain the last available image")
+    let surface = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 128,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    surface.clear(CGRect(x: 0, y: 0, width: 32, height: 32))
+    require(!PreviewImages.isUsable(surface.makeImage()!), "reject a fully transparent screenshot")
+    surface.setFillColor(CGColor(gray: 0, alpha: 1))
+    surface.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+    require(PreviewImages.isUsable(surface.makeImage()!), "opaque black content remains a valid screenshot")
+    let startupGate = ControlledImageCapture()
+    let startup = PreviewImages(captureAccess: { true }, capture: startupGate.capture)
+    startup.setCaptureDemand(active: false)
+    let warmup = startup.preload([sample], for: .inventory)
+    await startupGate.waitUntilRequested()
+    startup.setCaptureDemand(active: true)
+    startup.setCaptureDemand(active: false)
+    startupGate.finish(key: sample.key, image: picture)
+    await warmup?.value
+    require(startup.cache[sample.key] === picture, "a quick panel visit cannot cancel the background warmup")
     var demandCaptures = 0
     let demandGate = ControlledImageCapture()
     let demandImages = PreviewImages(captureAccess: { true }, capture: { windows, current, publish in
@@ -176,7 +198,7 @@ func checkPreviewSettings() async -> Int32 {
     sessionActive = true
     // The console can return before the first successful capture preflight.
     sessionImages.updateAvailability(hasConsumers: true, captureGranted: false)
-    sessionTime += 0.3
+    sessionTime += 5
     await sessionImages.refresh([sample])?.value
     require(sessionImages.cache.isEmpty && sessionCaptures == 1, "no thumbnail is shown or captured while unlock permission is unresolved")
     sessionPermission = true
@@ -188,7 +210,7 @@ func checkPreviewSettings() async -> Int32 {
     sessionActive = true
     sessionPermission = false
     await sessionImages.refresh([sample])?.value
-    sessionTime += 5
+    sessionTime += 16
     sessionImages.updateAvailability(hasConsumers: true, captureGranted: false)
     sessionPermission = true
     sessionImages.updateAvailability(hasConsumers: true, captureGranted: true)
@@ -233,39 +255,95 @@ func checkPreviewSettings() async -> Int32 {
                   state: WindowState(id: index, minimized: false, canMinimize: true, fullScreen: false))
     }
     await images.refresh(many)?.value
-    require(images.cache.count == 64 && images.cache[many.last!.key] === picture && images.cache[many.first!.key] == nil,
-            "many windows keep recent images within the 64-image memory bound")
+    require(images.cache.count == 81 && images.cache[minimized.key] === picture,
+            "passing 64 windows does not evict a minimized thumbnail")
+    let limited = PreviewImages(captureAccess: { true }, memoryBudget: 2 * 40 * 30 * 4, capture: { windows, _, publish in
+        for window in windows { publish(window.key, picture) }
+    })
+    await limited.refresh([sample])?.value
+    limited.refresh([minimized])
+    await limited.refresh(Array(many.prefix(2)))?.value
+    require(limited.cache.count == 2 && limited.cache[sample.key] === picture && limited.cache[many[1].key] === picture,
+            "budget pressure evicts a recapturable window before a minimized one")
+    limited.retireClosedWindows(keeping: [many[1].key])
+    require(limited.cache.count == 1 && limited.cache[sample.key] == nil, "closed windows release their thumbnails")
     images.updateAvailability(hasConsumers: false, captureGranted: true)
     require(images.cache.isEmpty && images.refresh([sample]) == nil, "no image consumers clears retained imagery and prevents new capture")
     func pause(_ seconds: Double) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+    let hoverPanel = PreviewPanel()
+    let dockItem = DockItem(app: .current, frame: CGRect(x: 400, y: 600, width: 48, height: 48))
+    hoverPanel.show(item: dockItem, windows: [sample], images: images)
+    await pause(0.22)
+    let outside = CGPoint(x: -10000, y: -10000)
+    let inside = quartzPoint(CGPoint(x: hoverPanel.panel.frame.midX, y: hoverPanel.panel.frame.midY))
+    let bridge = CGPoint(x: dockItem.frame.midX, y: dockItem.frame.minY - 3)
+    require(hoverPanel.containsPointer(bridge), "the gap between the Dock icon and its preview stays protected")
+    hoverPanel.trackPointer(outside) { true }
+    await pause(0.035)
+    hoverPanel.trackPointer(inside) { false }
+    await pause(0.08)
+    require(hoverPanel.isVisible, "moving back inside cancels the pending dismissal")
+    hoverPanel.trackPointer(outside) { false }
+    await pause(0.11)
+    require(hoverPanel.isVisible, "the deadline rechecks pointer location before dismissing")
+    let leftAt = ProcessInfo.processInfo.systemUptime
+    hoverPanel.trackPointer(outside) { true }
+    await pause(0.05)
+    require(hoverPanel.isVisible, "the preview remains selectable during the exit grace period")
+    hoverPanel.trackPointer(outside) { true }
+    await pause(0.055)
+    require(!hoverPanel.isVisible, "continued pointer motion does not restart the 80 ms exit delay")
+    for _ in 0..<40 where hoverPanel.panel.isVisible { await pause(0.005) }
+    let elapsed = ProcessInfo.processInfo.systemUptime - leftAt
+    require(!hoverPanel.panel.isVisible && hoverPanel.panel.contentView == nil && elapsed < 0.23,
+            "the preview finishes fading and releases its views promptly (\(Int(elapsed * 1000)) ms)")
+    hoverPanel.hide(animated: false)
     var clock: TimeInterval = 100
-    let freshGate = ControlledImageCapture()
-    let freshImages = PreviewImages(captureAccess: { true }, now: { clock }, capture: freshGate.capture)
-    let olderRequest = freshImages.refresh([sample])
-    await freshGate.waitUntilRequested()
-    clock = 101
-    let presentedAt = freshImages.currentTime
-    require(!freshImages.hasFreshImages(for: [sample], since: presentedAt),
-            "an in-flight screenshot requested before a presentation is not current for it")
-    require(freshImages.refresh([sample]) == nil, "a presentation's request during an in-flight screenshot is queued")
-    freshGate.finish(key: sample.key, image: picture)
-    await olderRequest?.value
-    require(freshImages.cache[sample.key] === picture && !freshImages.hasFreshImages(for: [sample], since: presentedAt),
-            "the older screenshot alone does not release the newer presentation")
-    await freshGate.waitUntilRequested()
+    var batches: [[WindowKey]] = []
     let currentPicture = NSImage(size: NSSize(width: 40, height: 30))
-    freshGate.finish(key: sample.key, image: currentPicture)
-    await pause(0.02)
-    require(freshImages.cache[sample.key] === currentPicture && freshImages.hasFreshImages(for: [sample], since: presentedAt),
-            "the queued follow-up delivers a current screenshot and releases the presentation")
-    require(freshImages.hasFreshImages(for: [minimized], since: clock + 10), "minimized windows never hold a presentation")
-    freshImages.setCaptureDemand(active: false)
-    require(freshImages.hasFreshImages(for: [sample], since: clock + 10), "without capture demand nothing holds a presentation")
-    let failingImages = PreviewImages(captureAccess: { true }, now: { clock }, capture: { _, _, _ in throw CancellationError() })
-    let failedAt = failingImages.currentTime
-    await failingImages.refresh([sample])?.value
-    require(failingImages.hasFreshImages(for: [sample], since: failedAt), "a failed screenshot releases the presentation instead of holding it")
+    var nextImage = picture
+    let background = PreviewImages(captureAccess: { true }, now: { clock }, capture: { windows, _, publish in
+        batches.append(windows.map(\.key))
+        for window in windows { publish(window.key, nextImage) }
+    })
+    background.setCaptureDemand(active: false)
+    await background.preload([sample], for: .inventory)?.value
+    await background.preload([sample], for: .inventory)?.value
+    require(batches == [[sample.key]] && background.cache[sample.key] === picture,
+            "the first inventory warms the cache without repeated idle capture")
+    await background.preload([sample, many[0]], for: .inventory)?.value
+    require(batches.last == [many[0].key], "only the new window is captured")
+    nextImage = currentPicture
+    await background.preload([sample], for: .focusLost)?.value
+    require(background.cache[sample.key] === currentPicture, "focus loss updates the outgoing window")
+    nextImage = NSImage(size: NSSize(width: 1, height: 1))
+    await background.preload([sample], for: .focusLost)?.value
+    require(background.cache[sample.key] === currentPicture, "a degenerate image cannot replace the last useful frame")
+    clock += 31
+    require(background.preload([sample], for: .inventory) == nil, "idle scans do not refresh an old but usable image")
+    nextImage = picture
+    await background.preload([sample], for: .presentationEnded)?.value
+    require(background.cache[sample.key] === picture, "closing the chooser refreshes stale images for the next presentation")
 
+    panel.updatePreviewImage(picture, for: candidate.id)
+    panel.show(candidates: [candidate], selected: candidate.id, screen: NSScreen.main)
+    panel.updatePreviewImage(currentPicture, for: candidate.id)
+    require(containsPicture(panel.panel.contentView), "a visible card pins its first thumbnail")
+    panel.prepareContent(candidates: [candidate], screen: NSScreen.main)
+    require(containsPicture(panel.panel.contentView), "a layout rebuild preserves the pinned picture")
+    panel.hide()
+    panel.show(candidates: [candidate], selected: candidate.id, screen: NSScreen.main)
+    func containsCurrent(_ view: NSView?) -> Bool {
+        guard let view else { return false }
+        return (view as? NSImageView)?.image === currentPicture || view.subviews.contains { containsCurrent($0) }
+    }
+    require(containsCurrent(panel.panel.contentView), "the next presentation uses the newer picture")
+    panel.clearPreviewImages()
+    require(!containsCurrent(panel.panel.contentView), "revocation overrides pinning immediately")
+    panel.updatePreviewImage(picture, for: candidate.id)
+    panel.updatePreviewImage(currentPicture, for: candidate.id)
+    require(containsPicture(panel.panel.contentView), "a missing image can fill once while visible")
+    panel.hide()
     let second = AppWindow(element: sample.element, key: WindowKey(pid: getpid(), id: 502), title: "Controlled second", frame: sample.frame,
                            state: WindowState(id: 502, minimized: false, canMinimize: true, fullScreen: false))
     var attempts: [[WindowKey]] = []
@@ -274,9 +352,9 @@ func checkPreviewSettings() async -> Int32 {
         for window in windows where window.key == sample.key { publish(window.key, picture) }
     })
     await recovery.refresh([sample, second])?.value
-    await pause(0.25)
-    require(attempts == [[sample.key, second.key], [second.key]],
-            "only a missing thumbnail is retried, once even when capture keeps failing")
+    await pause(0.55)
+    require(attempts == [[sample.key, second.key], [second.key], [second.key]],
+            "only missing thumbnails receive two staggered retries")
     attempts.removeAll()
     await recovery.refresh([second])?.value
     recovery.setCaptureDemand(active: false)
@@ -300,9 +378,7 @@ func checkPreviewSettings() async -> Int32 {
     let switcher = NativeWindowSwitcher(controller: WindowController(), applicationFilter: { _ in false })
     switcher.setCandidatesForCheck([SwitcherCandidate(window: sample, app: .current), SwitcherCandidate(window: second, app: .current)])
     var selectionEvents: [Bool] = []
-    var ready = false
     switcher.onSelectionChanged = { selectionEvents.append($0) }
-    switcher.isReadyToReveal = { ready }
     func press(_ code: CGKeyCode) {
         let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
         event.flags = .maskCommand
@@ -313,30 +389,15 @@ func checkPreviewSettings() async -> Int32 {
         if active { requestedBeforeCards = switcher.panel.windowIDs.isEmpty }
         selectionEvents.append(active)
     }
-    ready = true
     press(48)
     require(selectionEvents.isEmpty, "the shortcut's input callback itself starts no screenshot work")
     await pause(0.05)
     require(selectionEvents == [true] && requestedBeforeCards && !switcher.panel.panel.isVisible,
             "screenshots are requested before cards are built, during the quick-switch interval")
     await pause(0.1)
-    require(switcher.panel.panel.isVisible, "ready screenshots add no wait beyond the quick-switch interval")
+    require(switcher.panel.panel.isVisible, "the chooser never waits for screenshots beyond the quick-switch interval")
     press(53)
     require(selectionEvents == [true, false] && !switcher.panel.panel.isVisible, "ending a selection ends its screenshot demand")
-    ready = false
-    press(48)
-    await pause(0.135)
-    require(switcher.isSelecting && !switcher.panel.panel.isVisible, "the chooser briefly waits past the quick-switch interval for current screenshots")
-    ready = true
-    await pause(0.025)
-    require(switcher.panel.panel.isVisible, "the chooser opens as soon as current screenshots are ready")
-    press(53)
-    ready = false
-    press(48)
-    await pause(0.12 + NativeWindowSwitcher.imageWaitLimit + 0.06)
-    require(NativeWindowSwitcher.imageWaitLimit <= 0.05 && switcher.panel.panel.isVisible,
-            "slow screenshots hold the chooser at most 50 ms beyond the quick-switch interval")
-    press(53)
     press(48)
     await pause(0.05)
     press(53)

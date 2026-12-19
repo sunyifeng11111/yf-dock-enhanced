@@ -28,9 +28,11 @@ func checkFeatureServices() async -> Int32 {
     // empty controlled inventory rather than depending on the user's apps.
     service.switcher = NativeWindowSwitcher(controller: service.controller, applicationFilter: { _ in false })
     defer { service.stop() }
-    let window = AppWindow(element: AXUIElementCreateApplication(getpid()), key: WindowKey(pid: getpid(), id: 9001),
+    let element = AXUIElementCreateApplication(getpid())
+    let key = service.controller.windowKey(for: element, pid: getpid())
+    let window = AppWindow(element: element, key: key,
                            title: "Controlled image", frame: CGRect(x: 0, y: 0, width: 400, height: 300),
-                           state: WindowState(id: 9001, minimized: false, canMinimize: true, fullScreen: false))
+                           state: WindowState(id: key.id, minimized: false, canMinimize: true, fullScreen: false))
     let suite = "dev.yifeng.DockEnhanced.services.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -53,7 +55,7 @@ func checkFeatureServices() async -> Int32 {
             require(service.running == (hover || click || switcher || shake), name + " has the expected service availability")
             require(service.switcherAvailable == switcher, name + " reports actual keyboard capability independently")
             let idleRequest = service.images.refresh([window])
-            require(idleRequest == nil, name + " never captures while both panels are hidden")
+            require(idleRequest == nil, name + " ignores presentation requests while both panels are hidden")
             if hover || switcher {
                 if hover {
                     service.preview.show(item: DockItem(app: .current, frame: window.frame), windows: [window], images: service.images)
@@ -67,10 +69,16 @@ func checkFeatureServices() async -> Int32 {
                 require(service.preview.panel.contentView == nil && service.switcher.panel.panel.contentView == nil,
                         name + " releases hidden card views instead of retaining their screenshots")
                 require(service.images.refresh([window]) == nil && service.images.cache[window.key] === picture,
-                        name + " stops capture on close and preserves cached imagery")
+                        name + " ends presentation demand on close and preserves cached imagery")
             } else { require(service.images.cache.isEmpty, name + " has no retained image consumers") }
         }
     }
+    service.images.clear()
+    let beforeWarmup = captures
+    service.switcher.onCandidatesChanged?([SwitcherCandidate(window: window, app: .current)])
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    require(captures == beforeWarmup + 1 && service.images.cache[key] === picture,
+            "the inventory preloads a new thumbnail before either panel opens")
     let beforeIdle = captures
     service.switcher.onCandidatesChanged?([SwitcherCandidate(window: window, app: .current)])
     try? await Task.sleep(nanoseconds: 2_300_000_000)

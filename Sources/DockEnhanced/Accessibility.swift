@@ -64,6 +64,12 @@ final class WindowIdentityRegistry {
         return WindowKey(pid: pid, id: next)
     }
 
+    func knownKeys() -> Set<WindowKey> {
+        lock.withLock {
+            Set(entries.flatMap { pid, elements in elements.map { WindowKey(pid: pid, id: $0.1) } })
+        }
+    }
+
     func knownElements(for pid: pid_t) -> [AXUIElement] {
         lock.lock()
         defer { lock.unlock() }

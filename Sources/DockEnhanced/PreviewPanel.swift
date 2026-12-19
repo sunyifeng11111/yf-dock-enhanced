@@ -26,7 +26,8 @@ final class PreviewCard: NSButton {
         wantsLayer = true
         layer?.cornerRadius = 16
         layer?.backgroundColor = NSColor.clear.cgColor
-        thumbnail.frame = CGRect(x: 8, y: 8, width: frame.width - 16, height: 126)
+        let titleFrame = CGRect(x: 10, y: frame.height - 27, width: frame.width - 20, height: 20)
+        thumbnail.frame = CGRect(x: 8, y: 7, width: frame.width - 16, height: titleFrame.minY - 13)
         thumbnail.imageScaling = .scaleProportionallyUpOrDown
         thumbnail.imageAlignment = .alignCenter
         thumbnail.wantsLayer = true
@@ -34,7 +35,7 @@ final class PreviewCard: NSButton {
         thumbnail.layer?.masksToBounds = true
         addSubview(thumbnail)
         name.stringValue = window.title
-        name.frame = CGRect(x: 10, y: 143, width: frame.width - 20, height: 20)
+        name.frame = titleFrame
         name.font = .systemFont(ofSize: 13)
         name.alignment = .center
         name.lineBreakMode = .byTruncatingTail
@@ -100,6 +101,7 @@ final class PreviewPanel {
     private var anchor = CGRect.zero
     private var presented = false
     private var transitionGeneration = 0
+    private var pendingDismissal: DispatchWorkItem?
     var onSelect: ((AppWindow, NSRunningApplication) -> Void)?
     var onVisibilityChanged: (() -> Void)?
 
@@ -116,9 +118,20 @@ final class PreviewPanel {
 
     var isVisible: Bool { presented }
 
+    #if DEBUG
+    func cardCenterForCheck(at index: Int) -> CGPoint? {
+        guard presented, cards.indices.contains(index) else { return nil }
+        let card = cards[index]
+        card.scrollToVisible(card.bounds)
+        let center = CGPoint(x: card.bounds.midX, y: card.bounds.midY)
+        return quartzPoint(panel.convertPoint(toScreen: card.convert(center, to: nil)))
+    }
+    #endif
+
     func show(item: DockItem, windows: [AppWindow], images: PreviewImages) {
         panel.setAccessibilityTitle(L("Dock 窗口预览"))
         guard !windows.isEmpty else { hide(); return }
+        cancelDismissal()
         let wasPresented = presented
         transitionGeneration += 1
         presented = true
@@ -128,12 +141,13 @@ final class PreviewPanel {
         anchor = CGRect(origin: origin, size: item.frame.size)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: anchor.midX, y: anchor.midY)) }) ?? NSScreen.main
         let available = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
-        let cardWidth: CGFloat = 234
-        let gap: CGFloat = 10
-        let padding: CGFloat = 12
+        let cardWidth: CGFloat = 202
+        let cardHeight: CGFloat = 148
+        let gap: CGFloat = 8
+        let padding: CGFloat = 10
         let documentWidth = CGFloat(windows.count) * cardWidth + CGFloat(windows.count - 1) * gap
         let width = min(documentWidth + 2 * padding, available.width - 24)
-        let size = CGSize(width: max(180, width), height: 220)
+        let size = CGSize(width: max(180, width), height: cardHeight + 44)
         var position = CGPoint(x: anchor.midX - size.width / 2, y: anchor.maxY + 10)
         let full = screen?.frame ?? available
         if anchor.midX - full.minX < 100 {
@@ -152,15 +166,15 @@ final class PreviewPanel {
         let header = NSTextField(labelWithString: item.app.localizedName ?? L("应用"))
         header.font = .systemFont(ofSize: 14, weight: .medium)
         header.alignment = .center
-        header.frame = CGRect(x: 20, y: 188, width: size.width - 40, height: 20)
+        header.frame = CGRect(x: 20, y: size.height - padding - 20, width: size.width - 40, height: 20)
         content.addSubview(header)
-        let scroll = NSScrollView(frame: CGRect(x: padding, y: 10, width: size.width - 2 * padding, height: 170))
+        let scroll = NSScrollView(frame: CGRect(x: padding, y: 8, width: size.width - 2 * padding, height: cardHeight))
         scroll.drawsBackground = false
         scroll.hasHorizontalScroller = documentWidth > scroll.frame.width
         scroll.autohidesScrollers = true
-        let document = NSView(frame: CGRect(x: 0, y: 0, width: documentWidth, height: 170))
+        let document = NSView(frame: CGRect(x: 0, y: 0, width: documentWidth, height: cardHeight))
         cards = windows.enumerated().map { index, window in
-            let card = PreviewCard(window: window, frame: CGRect(x: CGFloat(index) * (cardWidth + gap), y: 0, width: cardWidth, height: 170))
+            let card = PreviewCard(window: window, frame: CGRect(x: CGFloat(index) * (cardWidth + gap), y: 0, width: cardWidth, height: cardHeight))
             card.selected = { [weak self] selectedWindow in
                 self?.onSelect?(selectedWindow, item.app)
                 self?.hide()
@@ -217,7 +231,28 @@ final class PreviewPanel {
         presented && panel.frame.union(anchor).insetBy(dx: -8, dy: -8).contains(appKitPoint(point))
     }
 
+    // Use the first exit event. Continuing to move outside must not keep
+    // extending the grace period. Recheck before hiding in case an event was lost.
+    func trackPointer(_ point: CGPoint, shouldDismiss: @escaping () -> Bool) {
+        guard presented else { return }
+        if containsPointer(point) { cancelDismissal(); return }
+        guard pendingDismissal == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingDismissal = nil
+            if self.presented && shouldDismiss() { self.hide() }
+        }
+        pendingDismissal = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+
+    func cancelDismissal() {
+        pendingDismissal?.cancel()
+        pendingDismissal = nil
+    }
+
     func hide(animated: Bool = true) {
+        cancelDismissal()
         guard presented || !animated else { return }
         let wasPresented = presented
         presented = false
@@ -233,7 +268,7 @@ final class PreviewPanel {
             return
         }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.08 : 0.13
+            context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.06
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
             panel.animator().alphaValue = 0
         } completionHandler: { [weak self] in

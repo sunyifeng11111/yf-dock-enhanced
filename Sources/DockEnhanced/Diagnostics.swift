@@ -196,8 +196,8 @@ final class NativeIntegrationCheck {
                 try require(menuRemainedOpen && previewStayedHidden, "keyboard navigation in an open Dock menu keeps previews suppressed")
                 _ = try await hover(app)
                 try require(service.preview.isVisible, "hover resumes after the native Dock menu closes")
-                let previewFrame = service.preview.panel.frame
-                move(to: quartzPoint(CGPoint(x: previewFrame.minX + 12 + 244 + 117, y: previewFrame.minY + 100)))
+                guard let secondCard = service.preview.cardCenterForCheck(at: 1) else { throw failure("missing second preview card") }
+                move(to: secondCard)
                 await pause(0.25)
                 try await savePreview(service.preview.panel, path: "/tmp/dock-enhanced-preview.png")
                 if let portrait = windows.first(where: { $0.frame.height > $0.frame.width }),
@@ -230,9 +230,8 @@ final class NativeIntegrationCheck {
                     selectedKey = window.key
                     originalSelection?(window, selectedApp)
                 }
-                let panel = service.preview.panel.frame
-                let clickInPanel = CGPoint(x: panel.minX + 12 + 244 + 117, y: panel.minY + 100)
-                click(at: quartzPoint(clickInPanel))
+                guard let clickInPanel = service.preview.cardCenterForCheck(at: 1) else { throw failure("missing second preview card") }
+                click(at: clickInPanel)
                 await pause(0.5)
                 let owner = AXUIElementCreateApplication(app.processIdentifier)
                 let focused: AXUIElement? = AX.value(owner, kAXFocusedWindowAttribute)
@@ -338,8 +337,8 @@ final class NativeIntegrationCheck {
                     "Dock click retains native behavior when click control is disabled")
         _ = try await hover(app)
         guard let selected = service.preview.windowKeys.first else { throw failure("preview-only mode has no selectable windows") }
-        let panel = service.preview.panel.frame
-        click(at: quartzPoint(CGPoint(x: panel.minX + 12 + 117, y: panel.minY + 100)))
+        guard let firstCard = service.preview.cardCenterForCheck(at: 0) else { throw failure("missing first preview card") }
+        click(at: firstCard)
         await pause(0.7)
         let focused: AXUIElement? = AX.value(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute)
         try require(focused.map { service.controller.windowKey(for: $0, pid: app.processIdentifier) } == selected, "preview selection works with click control disabled")

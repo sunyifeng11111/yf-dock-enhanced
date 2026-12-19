@@ -72,6 +72,25 @@ final class ThumbnailDeliveryCheck: NSObject, NSApplicationDelegate {
                 service.images.setCaptureDemand(active: false)
                 service.images.clear()
             }
+            if result == 0 {
+                await service.images.preload([window], for: .inventory)?.value
+                let first = service.images.cache[window.key]
+                service.switcher.panel.show(candidates: [candidate], selected: candidate.id, screen: NSScreen.main)
+                fixture.contentView?.layer?.backgroundColor = NSColor.systemOrange.cgColor
+                await service.images.preload([window], for: .focusLost)?.value
+                let latest = service.images.cache[window.key]
+                let pinned = first.map { Self.contains($0, in: service.switcher.panel.panel.contentView) } ?? false
+                service.switcher.panel.hide()
+                service.switcher.panel.show(candidates: [candidate], selected: candidate.id, screen: NSScreen.main)
+                if pinned, let latest, first !== latest, Self.contains(latest, in: service.switcher.panel.panel.contentView) {
+                    print("PASS: a preloaded screenshot stays pinned until the next chooser opens")
+                } else {
+                    print("FAIL: a background screenshot either changed an open chooser or missed the next one")
+                    result = 1
+                }
+                service.switcher.panel.hide()
+                service.images.clear()
+            }
             // A window can disappear from the shareable list for one request
             // as it returns to the desktop. Neither panel should need reopening.
             if result == 0 {
